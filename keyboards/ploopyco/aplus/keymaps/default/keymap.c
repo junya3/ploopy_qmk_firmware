@@ -99,9 +99,53 @@ const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(m
 
 enum { MAC_LAYER_COLOUR = 0, WINDOWS_LAYER_COLOUR, OTHER_LAYER_COLOUR };
 
-enum my_keycodes { PKC_GESTURE = SAFE_RANGE, PKC_DRAG_SCROLL };
+enum my_keycodes {
+    PKC_GESTURE = SAFE_RANGE,
+    PKC_DRAG_SCROLL,
+
+    PKC_WINDOW_LEFT,
+    PKC_WINDOW_RIGHT,
+    PKC_WINDOW_MAXIMIZE,
+    PKC_WINDOW_MINIMIZE,
+    PKC_MISSION_CONTROL,
+};
 
 enum { LAYER_BASE = 0 };
+
+// --------------------------------------
+// コンボ系
+// --------------------------------------
+
+enum combos {
+    WINDOW_LEFT_COMBO,
+    WINDOW_RIGHT_COMBO,
+    WINDOW_MAXIMIZE_COMBO,
+    WINDOW_MINIMIZE_COMBO,
+    MISSION_CONTROL_COMBO,
+    BOOTLOADER_COMBO,
+};
+
+// 左上 + 左下
+const uint16_t PROGMEM window_left_combo[] = {MS_BTN4, PKC_DRAG_SCROLL, COMBO_END};
+
+// 右上 + 右下
+const uint16_t PROGMEM window_right_combo[] = {MS_BTN5, PKC_GESTURE, COMBO_END};
+
+// 左上中央 + 右上中央
+const uint16_t PROGMEM window_maximize_combo[] = {KC_F12, MS_BTN3, COMBO_END};
+
+// 右下 + 左下
+const uint16_t PROGMEM window_minimize_combo[] = {PKC_GESTURE, PKC_DRAG_SCROLL, COMBO_END};
+
+// 左ノブ + 右ノブ
+const uint16_t PROGMEM mission_control_combo[] = {MS_BTN1, MS_BTN2, COMBO_END};
+
+// 4隅すべて
+const uint16_t PROGMEM bootloader_combo[] = {MS_BTN4, MS_BTN5, PKC_GESTURE, PKC_DRAG_SCROLL, COMBO_END};
+
+combo_t key_combos[] = {
+    [WINDOW_LEFT_COMBO] = COMBO(window_left_combo, PKC_WINDOW_LEFT), [WINDOW_RIGHT_COMBO] = COMBO(window_right_combo, PKC_WINDOW_RIGHT), [WINDOW_MAXIMIZE_COMBO] = COMBO(window_maximize_combo, PKC_WINDOW_MAXIMIZE), [WINDOW_MINIMIZE_COMBO] = COMBO(window_minimize_combo, PKC_WINDOW_MINIMIZE), [MISSION_CONTROL_COMBO] = COMBO(mission_control_combo, PKC_MISSION_CONTROL), [BOOTLOADER_COMBO] = COMBO(bootloader_combo, QK_BOOT),
+};
 
 /* ========================================================================= */
 /* OS 判定                                                                   */
@@ -116,6 +160,60 @@ static inline bool host_is_apple(os_variant_t os) {
    参考: https://github.com/qmk/qmk_firmware/issues/17585#issuecomment-2325248167 */
 static inline bool host_uses_hires_scroll(os_variant_t os) {
     return os == OS_WINDOWS || os == OS_LINUX;
+}
+
+/* ========================================================================= */
+/* ウィンドウ操作                                                            */
+/* ========================================================================= */
+
+static void window_left(void) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
+        tap_code16(LALT(KC_LEFT));
+    } else if (os == OS_WINDOWS) {
+        tap_code16(LGUI(KC_LEFT));
+    }
+}
+
+static void window_right(void) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
+        tap_code16(LALT(KC_RIGHT));
+    } else if (os == OS_WINDOWS) {
+        tap_code16(LGUI(KC_RIGHT));
+    }
+}
+
+static void window_maximize(void) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
+        tap_code16(LCA(KC_UP));
+    } else if (os == OS_WINDOWS) {
+        tap_code16(LGUI(KC_UP));
+    }
+}
+
+static void window_minimize(void) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
+        tap_code16(G(KC_M));
+    } else if (os == OS_WINDOWS) {
+        tap_code16(LGUI(KC_DOWN));
+    }
+}
+
+static void mission_control(void) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
+        tap_code16(LCTL(KC_UP));
+    } else if (os == OS_WINDOWS) {
+        tap_code16(LGUI(KC_TAB));
+    }
 }
 
 /* ========================================================================= */
@@ -200,7 +298,7 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
     // 下段: 右下 | 左下 | 左ノブ | 右ノブ
 
     [LAYER_BASE] = LAYOUT(
-        MS_BTN4,     KC_NO,           MS_BTN3, MS_BTN5,
+        MS_BTN4,     KC_F12,           MS_BTN3, MS_BTN5,
         PKC_GESTURE, PKC_DRAG_SCROLL, MS_BTN1, MS_BTN2
     ),
     [1] = LAYER_TRANSPARENT,
@@ -308,6 +406,36 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
 
         case PKC_DRAG_SCROLL:
             is_drag_scroll = record->event.pressed;
+            return false;
+
+        case PKC_WINDOW_LEFT:
+            if (record->event.pressed) {
+                window_left();
+            }
+            return false;
+
+        case PKC_WINDOW_RIGHT:
+            if (record->event.pressed) {
+                window_right();
+            }
+            return false;
+
+        case PKC_WINDOW_MAXIMIZE:
+            if (record->event.pressed) {
+                window_maximize();
+            }
+            return false;
+
+        case PKC_WINDOW_MINIMIZE:
+            if (record->event.pressed) {
+                window_minimize();
+            }
+            return false;
+
+        case PKC_MISSION_CONTROL:
+            if (record->event.pressed) {
+                mission_control();
+            }
             return false;
 
         default:
