@@ -20,9 +20,14 @@
 #include "rgblight.h"
 #include "print.h"
 #include "action.h"
+#include <math.h>
 
 #include "../../../common/tmag5273wheel.h"
 #include "pointing_device_gestures.h"
+
+/* Ploopy のドラッグスクロール積算値（ploopyco.c で定義）。 */
+extern float scroll_accumulated_h;
+extern float scroll_accumulated_v;
 
 /* ========================================================================= */
 /* 定数                                                                      */
@@ -88,13 +93,34 @@ static uint32_t startup_led_timer   = 0;
 static uint32_t startup_led_timeout = STARTUP_LED_FALLBACK_MS;
 static bool     startup_led_active  = false;
 
+/* ワンショットジェスチャー状態。 */
+#define GESTURE_TAIL_IDLE_MS 150
+#define GESTURE_TAIL_MOTION_THRESHOLD 1
+
+static bool    gesture_armed            = false;
+static int32_t gesture_start_position_x = 0;
+static int32_t gesture_start_position_y = 0;
+
+/* ジェスチャー成立後、ボールの慣性が収まるまでカーソル移動を抑制する。 */
+static bool     gesture_tail_suppressing  = false;
+static uint32_t gesture_last_motion_timer = 0;
+
+/* ドラッグスクロールの切り替えと、積算値の初期化をまとめる。 */
+static void drag_scroll_set_mode(bool enabled) {
+    is_drag_scroll = enabled;
+
+    /* モード切り替え時に前回の端数が残らないようにする。 */
+    scroll_accumulated_h          = 0.0f;
+    scroll_accumulated_v          = 0.0f;
+}
+
 /* ========================================================================= */
 /* LED レイヤー                                                              */
 /* ========================================================================= */
 
-const rgblight_segment_t PROGMEM mac_layer_colour[]     = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_NAVGREEN});
-const rgblight_segment_t PROGMEM windows_layer_colour[] = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_NAVBLUE});
-const rgblight_segment_t PROGMEM other_layer_colour[]   = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_GESTUREYELLOW});
+const rgblight_segment_t PROGMEM mac_layer_colour[]     = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_GREEN});
+const rgblight_segment_t PROGMEM windows_layer_colour[] = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_BLUE});
+const rgblight_segment_t PROGMEM other_layer_colour[]   = RGBLIGHT_LAYER_SEGMENTS({0, 2, HSV_YELLOW});
 
 /* 起動時にホストOSを示すための点灯レイヤー。 */
 const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(mac_layer_colour, windows_layer_colour, other_layer_colour);
@@ -151,7 +177,7 @@ static void window_maximize(void) {
     const os_variant_t os = detected_host_os();
 
     if (host_is_apple(os)) {
-        tap_code16(LCA(KC_UP));
+        tap_code16(LALT(KC_UP));
     } else if (os == OS_WINDOWS) {
         tap_code16(LGUI(KC_UP));
     }
@@ -259,8 +285,8 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
     // 下段: 左下 | 右下 | 左ノブ | 右ノブ
 
     [LAYER_BASE] = LAYOUT(
-        MS_BTN4,     KC_F12,           MS_BTN3, MS_BTN5,
-        PKC_GESTURE, PKC_DRAG_SCROLL, MS_BTN1, MS_BTN2
+        MS_BTN4,    MS_BTN5,    MS_BTN3,            MS_BTN2,
+        MS_BTN1,    KC_F12,     PKC_DRAG_SCROLL,    PKC_GESTURE
     ),
     [1] = LAYER_TRANSPARENT,
     [2] = LAYER_TRANSPARENT,
@@ -366,14 +392,23 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     switch (keycode) {
         case PKC_GESTURE:
             if (record->event.pressed) {
-                pointing_device_gestures_start();
-            } else {
-                pointing_device_gestures_end();
+                /* もう一度押すと待機中のジェスチャーをキャンセルする。 */
+                gesture_armed            = !gesture_armed;
+                gesture_start_position_x = 0;
+                gesture_start_position_y = 0;
+
+                /* 新しいジェスチャー操作を開始／キャンセルしたら、残留抑制をリセットする。 */
+                gesture_tail_suppressing  = false;
+                gesture_last_motion_timer = 0;
             }
+            /* 解放ではジェスチャーモードを終了しない。 */
             return false;
 
         case PKC_DRAG_SCROLL:
-            is_drag_scroll = record->event.pressed;
+            /* 押すたびにトグル。解放イベントでは状態を変えない。 */
+            if (record->event.pressed) {
+                drag_scroll_set_mode(!is_drag_scroll);
+            }
             return false;
 
         default:
@@ -393,22 +428,20 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
 
 /* info.json の物理マトリクス座標に対応するボタンID。 */
 enum physical_buttons {
-    PHYS_BOTTOM_LEFT = 0,       // (0, 0)
-    PHYS_TOP_LEFT,              // (0, 1)
-    PHYS_TOP_LEFT_INNER,        // (0, 2)
-    PHYS_TOP_RIGHT_INNER,       // (0, 3)
-    PHYS_TOP_RIGHT,             // (0, 4)
-    PHYS_BOTTOM_RIGHT,          // (0, 5)
-    PHYS_LEFT_KNOB,             // (0, 6)
-    PHYS_RIGHT_KNOB,            // (0, 7)
+    PHYS_BOTTOM_LEFT = 0, // (0, 0)
+    PHYS_TOP_LEFT,        // (0, 1)
+    PHYS_TOP_LEFT_INNER,  // (0, 2)
+    PHYS_TOP_RIGHT_INNER, // (0, 3)
+    PHYS_TOP_RIGHT,       // (0, 4)
+    PHYS_BOTTOM_RIGHT,    // (0, 5)
+    PHYS_LEFT_KNOB,       // (0, 6)
+    PHYS_RIGHT_KNOB,      // (0, 7)
     PHYS_BUTTON_COUNT,
 };
 
 #define PHYS_BIT(id) ((uint8_t)(1U << (id)))
 
-#define PHYS_BOOTLOADER_MASK \
-    (PHYS_BIT(PHYS_BOTTOM_LEFT) | PHYS_BIT(PHYS_TOP_LEFT) | \
-     PHYS_BIT(PHYS_TOP_RIGHT) | PHYS_BIT(PHYS_BOTTOM_RIGHT))
+#define PHYS_BOOTLOADER_MASK (PHYS_BIT(PHYS_BOTTOM_LEFT) | PHYS_BIT(PHYS_TOP_LEFT) | PHYS_BIT(PHYS_TOP_RIGHT) | PHYS_BIT(PHYS_BOTTOM_RIGHT))
 
 enum physical_combo_actions {
     PHYS_ACTION_NONE,
@@ -429,24 +462,27 @@ static physical_buffered_event_t physical_event_buffer[PHYSICAL_EVENT_BUFFER_SIZ
 static uint8_t                   physical_event_count = 0;
 
 static uint16_t physical_current_press_id[PHYS_BUTTON_COUNT] = {0};
-static uint16_t physical_next_press_id = 1;
+static uint16_t physical_next_press_id                       = 1;
 
 static uint32_t physical_pressed_at[PHYS_BUTTON_COUNT] = {0};
-static uint32_t physical_group_started_at = 0;
-static uint32_t physical_candidate_started_at = 0;
+static uint32_t physical_group_started_at              = 0;
+static uint32_t physical_candidate_started_at          = 0;
 
-static uint8_t physical_down_mask = 0;
-static uint8_t physical_consumed_mask = 0;
+static uint8_t physical_down_mask        = 0;
+static uint8_t physical_consumed_mask    = 0;
 static uint8_t physical_passthrough_mask = 0;
+/* バッファオーバーフロー時に、その時点で押されているキーを解放まで破棄する。 */
+static uint8_t physical_discard_mask = 0;
+/* スクロールモード解除に使ったクリックは、解放まで通常処理へ流さない。 */
+static uint8_t physical_drag_scroll_exit_mask = 0;
 
-static bool physical_combo_active = false;
+static bool physical_combo_active       = false;
 static bool physical_bootloader_pending = false;
-static bool physical_replaying = false;
+static bool physical_replaying          = false;
 
-static enum physical_combo_actions physical_combo_candidate = PHYS_ACTION_NONE;
-static uint16_t physical_candidate_press_id_a = 0;
-static uint16_t physical_candidate_press_id_b = 0;
-
+static enum physical_combo_actions physical_combo_candidate      = PHYS_ACTION_NONE;
+static uint16_t                    physical_candidate_press_id_a = 0;
+static uint16_t                    physical_candidate_press_id_b = 0;
 
 /* row / col から物理ボタンIDを取得する。 */
 static int8_t physical_button_from_position(uint8_t row, uint8_t col) {
@@ -455,18 +491,26 @@ static int8_t physical_button_from_position(uint8_t row, uint8_t col) {
     }
 
     switch (col) {
-        case 0: return PHYS_BOTTOM_LEFT;
-        case 1: return PHYS_TOP_LEFT;
-        case 2: return PHYS_TOP_LEFT_INNER;
-        case 3: return PHYS_TOP_RIGHT_INNER;
-        case 4: return PHYS_TOP_RIGHT;
-        case 5: return PHYS_BOTTOM_RIGHT;
-        case 6: return PHYS_LEFT_KNOB;
-        case 7: return PHYS_RIGHT_KNOB;
-        default: return -1;
+        case 0:
+            return PHYS_BOTTOM_LEFT;
+        case 1:
+            return PHYS_TOP_LEFT;
+        case 2:
+            return PHYS_TOP_LEFT_INNER;
+        case 3:
+            return PHYS_TOP_RIGHT_INNER;
+        case 4:
+            return PHYS_TOP_RIGHT;
+        case 5:
+            return PHYS_BOTTOM_RIGHT;
+        case 6:
+            return PHYS_LEFT_KNOB;
+        case 7:
+            return PHYS_RIGHT_KNOB;
+        default:
+            return -1;
     }
 }
-
 
 /* 押下イベントごとの一意なIDを発行する。0は未使用。 */
 static uint16_t physical_allocate_press_id(void) {
@@ -483,7 +527,6 @@ static uint16_t physical_allocate_press_id(void) {
     return id;
 }
 
-
 /* イベントを保存する。 */
 static bool physical_buffer_event(keyevent_t event, uint16_t press_id) {
     if (physical_event_count >= PHYSICAL_EVENT_BUFFER_SIZE) {
@@ -498,7 +541,6 @@ static bool physical_buffer_event(keyevent_t event, uint16_t press_id) {
     return true;
 }
 
-
 /* 指定した2ボタンが同時に押され、押下間隔が判定時間内か調べる。 */
 static bool physical_pair_is_down(uint8_t a, uint8_t b) {
     const uint8_t mask = PHYS_BIT(a) | PHYS_BIT(b);
@@ -507,13 +549,12 @@ static bool physical_pair_is_down(uint8_t a, uint8_t b) {
         return false;
     }
 
-    const uint32_t age_a = timer_elapsed32(physical_pressed_at[a]);
-    const uint32_t age_b = timer_elapsed32(physical_pressed_at[b]);
+    const uint32_t age_a     = timer_elapsed32(physical_pressed_at[a]);
+    const uint32_t age_b     = timer_elapsed32(physical_pressed_at[b]);
     const uint32_t older_age = (age_a > age_b) ? age_a : age_b;
 
     return older_age <= PHYSICAL_COMBO_TERM_MS;
 }
-
 
 /* コンボを記録する。判定期限はペアのうち先に押されたボタンから数える。 */
 static void physical_combo_set_candidate(enum physical_combo_actions action, uint8_t a, uint8_t b) {
@@ -531,7 +572,6 @@ static void physical_combo_set_candidate(enum physical_combo_actions action, uin
     physical_candidate_press_id_a = physical_current_press_id[a];
     physical_candidate_press_id_b = physical_current_press_id[b];
 }
-
 
 /* 4隅がすべて押され、4つの押下が判定時間内に収まっているか調べる。 */
 static bool physical_bootloader_chord_is_down(void) {
@@ -557,7 +597,6 @@ static bool physical_bootloader_chord_is_down(void) {
 
     return oldest_age <= PHYSICAL_COMBO_TERM_MS;
 }
-
 
 /* 現在の押下状態からコンボを検出する。 */
 static void physical_combo_detect(void) {
@@ -589,7 +628,6 @@ static void physical_combo_detect(void) {
     }
 }
 
-
 /* 成立したコンボに対応するOSショートカットを実行する。 */
 static void physical_combo_execute(enum physical_combo_actions action) {
     switch (action) {
@@ -618,16 +656,15 @@ static void physical_combo_execute(enum physical_combo_actions action) {
     }
 }
 
-
 /* 判定グループを初期化する。消費中・通常処理中のキー状態は保持する。 */
 static void physical_combo_reset_group(void) {
-    physical_event_count = 0;
-    physical_down_mask = 0;
-    physical_combo_active = false;
+    physical_event_count        = 0;
+    physical_down_mask          = 0;
+    physical_combo_active       = false;
     physical_bootloader_pending = false;
-    physical_combo_candidate = PHYS_ACTION_NONE;
+    physical_combo_candidate    = PHYS_ACTION_NONE;
 
-    physical_group_started_at = 0;
+    physical_group_started_at     = 0;
     physical_candidate_started_at = 0;
     physical_candidate_press_id_a = 0;
     physical_candidate_press_id_b = 0;
@@ -637,34 +674,30 @@ static void physical_combo_reset_group(void) {
     }
 }
 
-
 /* 保留イベントを確定する。
-   allow_combo=false はバッファあふれ時の安全なフォールバック。 */
-static void physical_combo_finish(bool allow_combo) {
+   action_exec() によるイベント再生は housekeeping_task_user() からのみ実行し、
+   pre_process_record_user() の中で再入しないようにする。 */
+static void physical_combo_finish(void) {
     if (!physical_combo_active) {
         return;
     }
 
-    if (allow_combo && physical_bootloader_pending) {
+    if (physical_bootloader_pending) {
         physical_combo_reset_group();
         reset_keyboard();
         return;
     }
 
-    const enum physical_combo_actions action =
-        allow_combo ? physical_combo_candidate : PHYS_ACTION_NONE;
-
-    const uint16_t consumed_press_id_a = physical_candidate_press_id_a;
-    const uint16_t consumed_press_id_b = physical_candidate_press_id_b;
+    const enum physical_combo_actions action              = physical_combo_candidate;
+    const uint16_t                    consumed_press_id_a = physical_candidate_press_id_a;
+    const uint16_t                    consumed_press_id_b = physical_candidate_press_id_b;
 
     physical_replaying = true;
 
     for (uint8_t i = 0; i < physical_event_count; i++) {
         const physical_buffered_event_t *buffered = &physical_event_buffer[i];
 
-        if (action != PHYS_ACTION_NONE &&
-            (buffered->press_id == consumed_press_id_a ||
-             buffered->press_id == consumed_press_id_b)) {
+        if (action != PHYS_ACTION_NONE && (buffered->press_id == consumed_press_id_a || buffered->press_id == consumed_press_id_b)) {
             continue;
         }
 
@@ -686,8 +719,7 @@ static void physical_combo_finish(bool allow_combo) {
 
         const uint16_t press_id = physical_current_press_id[i];
 
-        if (action != PHYS_ACTION_NONE &&
-            (press_id == consumed_press_id_a || press_id == consumed_press_id_b)) {
+        if (action != PHYS_ACTION_NONE && (press_id == consumed_press_id_a || press_id == consumed_press_id_b)) {
             physical_consumed_mask |= bit;
         } else {
             physical_passthrough_mask |= bit;
@@ -700,59 +732,86 @@ static void physical_combo_finish(bool allow_combo) {
     physical_combo_execute(action);
 }
 
+/* バッファあふれ時は保留イベントを再生せず、安全側に倒して押下中のキーを解放まで破棄する。
+   イベント処理フック内から action_exec() を再入させないためのフォールバック。 */
+static void physical_combo_abort_buffer(uint8_t current_bit, bool current_pressed) {
+    uint8_t discard_mask = physical_down_mask;
 
-/* 判定時間が経過したグループを確定する。 */
+    if (current_pressed) {
+        discard_mask |= current_bit;
+    } else {
+        /* 今回のイベントが解放なら、そのキーは既に離されている。 */
+        discard_mask &= (uint8_t)~current_bit;
+    }
+
+    physical_discard_mask |= discard_mask;
+    physical_combo_reset_group();
+}
+
+/* 判定時間が経過したグループを確定する。
+   この関数は housekeeping_task_user() からだけ呼び出す。 */
 static void physical_combo_task(void) {
     if (!physical_combo_active) {
         return;
     }
 
     if (physical_bootloader_pending) {
-        physical_combo_finish(true);
+        physical_combo_finish();
         return;
     }
 
     if (physical_combo_candidate != PHYS_ACTION_NONE) {
-        if (timer_elapsed32(physical_candidate_started_at) > PHYSICAL_COMBO_TERM_MS) {
-            physical_combo_finish(true);
+        if (timer_elapsed32(physical_candidate_started_at) >= PHYSICAL_COMBO_TERM_MS) {
+            physical_combo_finish();
         }
         return;
     }
 
     /* コンボ不成立で全ボタンが離された場合は、待たずに通常イベントを再生する。 */
-    if (physical_down_mask == 0 ||
-        timer_elapsed32(physical_group_started_at) > PHYSICAL_COMBO_TERM_MS) {
-        physical_combo_finish(true);
+    if (physical_down_mask == 0 || timer_elapsed32(physical_group_started_at) >= PHYSICAL_COMBO_TERM_MS) {
+        physical_combo_finish();
     }
 }
-
 
 /* 物理位置ベースのイベント保留・コンボ判定。
    true を返したイベントは通常のQMK処理へ流さない。 */
 static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record) {
     (void)keycode;
 
-    /* action_exec() で再生中のイベントは、再度保留しない。 */
-    if (physical_replaying) {
+    /* エンコーダー等の非マトリクスイベントには row / col がない。 */
+    if (!IS_KEYEVENT(record->event)) {
         return false;
     }
 
-    const int8_t index = physical_button_from_position(
-        record->event.key.row,
-        record->event.key.col
-    );
+    const int8_t index = physical_button_from_position(record->event.key.row, record->event.key.col);
 
     if (index < 0) {
         return false;
     }
 
-    const uint8_t bit = PHYS_BIT(index);
-    const bool pressed = record->event.pressed;
+    const uint8_t bit     = PHYS_BIT(index);
+    const bool    pressed = record->event.pressed;
 
-    /* 期限切れグループを先に確定し、現在のイベントを別グループとして扱う。 */
-    physical_combo_task();
+    /* バッファオーバーフローで破棄対象になったキーは、解放まで抑制する。 */
+    if (physical_discard_mask & bit) {
+        if (!pressed) {
+            physical_discard_mask &= (uint8_t)~bit;
+        }
+        return true;
+    }
 
-    /* コンボに消費されたキーは、物理的に離されるまで抑制する。 */
+    /* 判定期限の確定は housekeeping_task_user() に一本化する。
+       ここで action_exec() を呼ぶと、イベント処理中に再入してしまう。 */
+
+    /* スクロールモード解除に使ったボタンは、解放イベントも破棄する。 */
+    if (physical_drag_scroll_exit_mask & bit) {
+        if (!pressed) {
+            physical_drag_scroll_exit_mask &= ~bit;
+        }
+        return true;
+    }
+
+    /* 既にコンボに消費されたボタンは、解放まで抑制する。 */
     if (physical_consumed_mask & bit) {
         if (!pressed) {
             physical_consumed_mask &= ~bit;
@@ -760,11 +819,33 @@ static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record)
         return true;
     }
 
-    /* 通常イベントとして再生済みのキーは、解放イベントだけQMKへ通す。 */
+    /* 通常イベントとして再生済みのボタンは、解放だけQMKへ通す。 */
     if (physical_passthrough_mask & bit) {
         if (!pressed) {
-            physical_passthrough_mask &= ~bit;
+            physical_passthrough_mask &= (uint8_t)~bit;
+            return false;
         }
+        /* 同じ押下中の重複イベントは通さない。 */
+        return true;
+    }
+
+    /* スクロールモード中の次のボタンクリックは、解除専用として消費する。
+       action_exec() によるイベント再生中もこの判定を通すため、同じバッファ内の
+       スクロール切り替え後に続くクリックも通常操作として漏れない。 */
+    if (is_drag_scroll && pressed) {
+        drag_scroll_set_mode(false);
+        physical_drag_scroll_exit_mask |= bit;
+
+        /* 再生中のイベントなら、グループ確定時に通常押下扱いされないよう除外する。 */
+        if (physical_replaying) {
+            physical_down_mask &= ~bit;
+            physical_current_press_id[index] = 0;
+        }
+        return true;
+    }
+
+    /* 保留イベントの再生中は、ここまでの特別処理以外をQMKへ通す。 */
+    if (physical_replaying) {
         return false;
     }
 
@@ -775,22 +856,20 @@ static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record)
         }
 
         if (!physical_combo_active) {
-            physical_combo_active = true;
+            physical_combo_active     = true;
             physical_group_started_at = timer_read32();
         }
 
         const uint16_t press_id = physical_allocate_press_id();
 
         if (!physical_buffer_event(record->event, press_id)) {
-            dprintf("Physical combo event buffer full; replaying pending events\n");
-            physical_combo_finish(false);
-
-            /* 今回のイベントは通常のQMK処理へ流す。 */
-            return false;
+            dprintf("Physical combo event buffer full; discarding pending group\n");
+            physical_combo_abort_buffer(bit, true);
+            return true;
         }
 
         physical_current_press_id[index] = press_id;
-        physical_pressed_at[index] = timer_read32();
+        physical_pressed_at[index]       = timer_read32();
         physical_down_mask |= bit;
 
         physical_combo_detect();
@@ -804,15 +883,9 @@ static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record)
         }
 
         if (!physical_buffer_event(record->event, press_id)) {
-            dprintf("Physical combo event buffer full; replaying pending events\n");
-            physical_combo_finish(false);
-
-            /*
-             * バッファ内の押下は再生済み。
-             * この解放イベントを通常処理へ通すため、passthrough状態を解除する。
-             */
-            physical_passthrough_mask &= ~bit;
-            return false;
+            dprintf("Physical combo event buffer full; discarding pending group\n");
+            physical_combo_abort_buffer(bit, false);
+            return true;
         }
 
         physical_current_press_id[index] = 0;
@@ -821,7 +894,6 @@ static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record)
 
     return true;
 }
-
 /* ========================================================================= */
 /* スクロール処理                                                            */
 /* ========================================================================= */
@@ -927,7 +999,63 @@ static int16_t wheel_scroll(wheel_t *w, int16_t delta, int8_t sign, bool outside
     return 0;
 }
 
+/* Ploopy標準処理の浮動小数点積算へ渡す前に、macOS/iOSの倍率を適用する。 */
+void pointing_device_task_pre_drag_scroll_user(float *movement_x, float *movement_y) {
+    if (host_is_apple(detected_host_os())) {
+        *movement_x *= PLOOPY_DRAGSCROLL_MAC_SCALE_H;
+        *movement_y *= PLOOPY_DRAGSCROLL_MAC_SCALE_V;
+    }
+}
+
 report_mouse_t pointing_device_task_user(report_mouse_t mouse_report) {
+    /* ジェスチャー待機中はボール移動を蓄積し、閾値に達したら方向を確定する。 */
+    if (gesture_armed) {
+        gesture_start_position_x += mouse_report.x;
+        gesture_start_position_y += mouse_report.y;
+
+        /* ジェスチャー操作中のボール移動はカーソル・スクロールとして送信しない。 */
+        mouse_report.x = 0;
+        mouse_report.y = 0;
+        mouse_report.v = 0;
+        mouse_report.h = 0;
+
+        const float gesture_x        = (float)gesture_start_position_x;
+        const float gesture_y        = (float)gesture_start_position_y;
+        const float gesture_distance = sqrtf((gesture_x * gesture_x) + (gesture_y * gesture_y));
+
+        if (gesture_distance >= POINTING_DEVICE_GESTURES_THRESHOLD) {
+            const float   radians         = atan2f(gesture_y, gesture_x);
+            const float   degrees         = 180.0f * radians / M_PI;
+            const int16_t angle           = (int16_t)degrees;
+            const uint8_t direction_count = 8;
+            const uint8_t direction       = ((angle + 360 + 360 / direction_count / 2) % 360 / (360 / direction_count)) % direction_count;
+
+            /* 方向を一度だけ実行し、ボールの慣性が収まるまでカーソル抑制を継続する。 */
+            gesture_armed             = false;
+            gesture_start_position_x  = 0;
+            gesture_start_position_y  = 0;
+            gesture_tail_suppressing  = true;
+            gesture_last_motion_timer = timer_read32();
+            pointing_device_gestures_trigger(direction);
+        }
+    }
+
+    /* ジェスチャー成立直後のボールの慣性移動を抑制する。
+       指定時間、一定以上の移動がなければ通常のカーソル操作に戻す。
+       縦・横のノブスクロールは独立したセンサーなので、ここでは抑制しない。 */
+    if (gesture_tail_suppressing) {
+        if (mouse_report.x > GESTURE_TAIL_MOTION_THRESHOLD || mouse_report.x < -GESTURE_TAIL_MOTION_THRESHOLD || mouse_report.y > GESTURE_TAIL_MOTION_THRESHOLD || mouse_report.y < -GESTURE_TAIL_MOTION_THRESHOLD) {
+            gesture_last_motion_timer = timer_read32();
+        }
+
+        mouse_report.x = 0;
+        mouse_report.y = 0;
+
+        if (timer_elapsed32(gesture_last_motion_timer) >= GESTURE_TAIL_IDLE_MS) {
+            gesture_tail_suppressing = false;
+        }
+    }
+
     /* 読み取りを間引く。 */
     const uint32_t elapsed_ms = timer_elapsed32(last_scroll_time);
     if (elapsed_ms <= WHEEL_READ_INTERVAL_MS) {

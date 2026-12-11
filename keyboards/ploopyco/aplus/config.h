@@ -40,9 +40,15 @@
 //#define POINTING_DEVICE_ACCEL_LIMIT 0.2        // lower limit of accel curve (minimum acceleration factor)
 
 #define PLOOPY_DRAGSCROLL_MOMENTARY
+
+/* ボールスクロールの基本倍率（WindowsではOS側の設定で微調整する）。 */
 #define PLOOPY_DRAGSCROLL_DIVISOR_H 1.0
 #define PLOOPY_DRAGSCROLL_DIVISOR_V 0.3
 #define PLOOPY_DRAGSCROLL_INVERT
+
+/* macOS / iOS のボールスクロールだけを追加で減速する初期値。 */
+#define PLOOPY_DRAGSCROLL_MAC_SCALE_H 0.010f
+#define PLOOPY_DRAGSCROLL_MAC_SCALE_V 0.003f
 
 /* PMW3360 Settings */
 #define PMW33XX_LIFTOFF_DISTANCE 0x00
@@ -84,5 +90,6 @@
 // --------------------------------------
 
 /* DPI Settings */
-#define PLOOPY_DPI_OPTIONS { 600 }
+/* 実機で600 CPIが少し遅く感じたため、800 CPIを試す。 */
+#define PLOOPY_DPI_OPTIONS { 800 }
 #define PLOOPY_DPI_DEFAULT 0

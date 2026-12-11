@@ -139,7 +139,15 @@ void cycle_dpi(void) {
     pointing_device_set_cpi(dpi_array[keyboard_config.dpi_config]);
 }
 
+/* User hook for modifying raw ball movement before drag-scroll conversion. */
+__attribute__((weak)) report_mouse_t pointing_device_task_pre_drag_scroll_user(report_mouse_t mouse_report) {
+    return mouse_report;
+}
+
 report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
+    /* Apply user scaling while x/y still contain raw ball movement. */
+    mouse_report = pointing_device_task_pre_drag_scroll_user(mouse_report);
+
     if (is_drag_scroll) {
         scroll_accumulated_h += (float)mouse_report.x / PLOOPY_DRAGSCROLL_DIVISOR_H;
         scroll_accumulated_v += (float)mouse_report.y / PLOOPY_DRAGSCROLL_DIVISOR_V;
