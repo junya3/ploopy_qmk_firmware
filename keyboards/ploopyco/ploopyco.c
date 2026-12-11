@@ -37,8 +37,7 @@
 #endif
 
 #ifndef PLOOPY_DPI_OPTIONS
-#    define PLOOPY_DPI_OPTIONS \
-        { 600, 900, 1200, 1600, 2400 }
+#    define PLOOPY_DPI_OPTIONS {600, 900, 1200, 1600, 2400}
 #    ifndef PLOOPY_DPI_DEFAULT
 #        define PLOOPY_DPI_DEFAULT 1
 #    endif
@@ -60,7 +59,7 @@
 #endif
 
 keyboard_config_t keyboard_config;
-uint16_t dpi_array[] = PLOOPY_DPI_OPTIONS;
+uint16_t          dpi_array[] = PLOOPY_DPI_OPTIONS;
 #define DPI_OPTION_SIZE ARRAY_SIZE(dpi_array)
 
 // Trackball State
@@ -139,30 +138,52 @@ void cycle_dpi(void) {
     pointing_device_set_cpi(dpi_array[keyboard_config.dpi_config]);
 }
 
-/* User hook for modifying raw ball movement before drag-scroll conversion. */
-__attribute__((weak)) report_mouse_t pointing_device_task_pre_drag_scroll_user(report_mouse_t mouse_report) {
-    return mouse_report;
+/* User hook for scaling raw ball movement as float values before drag-scroll accumulation. */
+__attribute__((weak)) void pointing_device_task_pre_drag_scroll_user(float *movement_x, float *movement_y) {
+    (void)movement_x;
+    (void)movement_y;
 }
 
 report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
-    /* Apply user scaling while x/y still contain raw ball movement. */
-    mouse_report = pointing_device_task_pre_drag_scroll_user(mouse_report);
-
     if (is_drag_scroll) {
-        scroll_accumulated_h += (float)mouse_report.x / PLOOPY_DRAGSCROLL_DIVISOR_H;
-        scroll_accumulated_v += (float)mouse_report.y / PLOOPY_DRAGSCROLL_DIVISOR_V;
+        /* Keep fractional movement until it reaches the scroll accumulator. */
+        float movement_x = (float)mouse_report.x;
+        float movement_y = (float)mouse_report.y;
+        pointing_device_task_pre_drag_scroll_user(&movement_x, &movement_y);
 
-        // Assign integer parts of accumulated scroll values to the mouse report
-        mouse_report.h = (int8_t)scroll_accumulated_h;
+        scroll_accumulated_h += movement_x / PLOOPY_DRAGSCROLL_DIVISOR_H;
+        scroll_accumulated_v += movement_y / PLOOPY_DRAGSCROLL_DIVISOR_V;
+
+        // Convert accumulated movement to the widest scroll report type enabled by QMK.
+        // Clamp before casting so the float-to-integer conversion stays in range.
+        float scroll_h = scroll_accumulated_h;
+        float scroll_v = scroll_accumulated_v;
+
+        if (scroll_h > (float)MOUSE_REPORT_HV_MAX) {
+            scroll_h = (float)MOUSE_REPORT_HV_MAX;
+        } else if (scroll_h < (float)MOUSE_REPORT_HV_MIN) {
+            scroll_h = (float)MOUSE_REPORT_HV_MIN;
+        }
+
+        if (scroll_v > (float)MOUSE_REPORT_HV_MAX) {
+            scroll_v = (float)MOUSE_REPORT_HV_MAX;
+        } else if (scroll_v < (float)MOUSE_REPORT_HV_MIN) {
+            scroll_v = (float)MOUSE_REPORT_HV_MIN;
+        }
+
+        const mouse_hv_report_t whole_h = (mouse_hv_report_t)scroll_h;
+        const mouse_hv_report_t whole_v = (mouse_hv_report_t)scroll_v;
+
+        mouse_report.h = whole_h;
 #ifdef PLOOPY_DRAGSCROLL_INVERT
-        mouse_report.v = -(int8_t)scroll_accumulated_v;
+        mouse_report.v = (mouse_hv_report_t)-whole_v;
 #else
-        mouse_report.v = (int8_t)scroll_accumulated_v;
+        mouse_report.v = whole_v;
 #endif
 
-        // Update accumulated scroll values by subtracting the integer parts
-        scroll_accumulated_h -= (int8_t)scroll_accumulated_h;
-        scroll_accumulated_v -= (int8_t)scroll_accumulated_v;
+        // Retain the fractional remainder for the next pointing-device report.
+        scroll_accumulated_h -= (float)whole_h;
+        scroll_accumulated_v -= (float)whole_v;
 
         // Clear the X and Y values of the mouse report
         mouse_report.x = 0;
@@ -177,7 +198,7 @@ report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
     return mouse_report;
 }
 
-bool process_record_kb(uint16_t keycode, keyrecord_t* record) {
+bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     if (debug_mouse) {
         dprintf("KL: kc: %u, col: %u, row: %u, pressed: %u\n", keycode, record->event.key.col, record->event.key.row, record->event.pressed);
     }
@@ -192,7 +213,7 @@ bool process_record_kb(uint16_t keycode, keyrecord_t* record) {
 
     if (keycode == DPI_CONFIG && record->event.pressed) {
         cycle_dpi();
-        dprintf( "ploopyco.c: cycle_dpi() called, current DPI is %d\n", keyboard_config.dpi_config);
+        dprintf("ploopyco.c: cycle_dpi() called, current DPI is %d\n", keyboard_config.dpi_config);
     }
 
     if (keycode == DRAG_SCROLL) {
@@ -214,7 +235,6 @@ bool process_record_kb(uint16_t keycode, keyrecord_t* record) {
 
 // Hardware Setup
 void keyboard_pre_init_kb(void) {
-
     /* Ground all output pins connected to ground. This provides additional
      * pathways to ground. If you're messing with this, know this: driving ANY
      * of these pins high will cause a short. On the MCU. Ka-blooey.
