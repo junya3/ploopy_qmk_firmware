@@ -146,16 +146,18 @@ __attribute__((weak)) void pointing_device_task_pre_drag_scroll_user(float *move
 
 report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
     if (is_drag_scroll) {
-        /* Keep fractional movement until it reaches the scroll accumulator. */
         float movement_x = (float)mouse_report.x;
         float movement_y = (float)mouse_report.y;
+
+        dprintf("RAW X=%d Y=%d\n", mouse_report.x, mouse_report.y);
+
         pointing_device_task_pre_drag_scroll_user(&movement_x, &movement_y);
+
+        dprintf("INPUT Xx100=%d Yx100=%d\n", (int)(movement_x * 100), (int)(movement_y * 100));
 
         scroll_accumulated_h += movement_x / PLOOPY_DRAGSCROLL_DIVISOR_H;
         scroll_accumulated_v += movement_y / PLOOPY_DRAGSCROLL_DIVISOR_V;
 
-        // Convert accumulated movement to the widest scroll report type enabled by QMK.
-        // Clamp before casting so the float-to-integer conversion stays in range.
         float scroll_h = scroll_accumulated_h;
         float scroll_v = scroll_accumulated_v;
 
@@ -174,6 +176,8 @@ report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
         const mouse_hv_report_t whole_h = (mouse_hv_report_t)scroll_h;
         const mouse_hv_report_t whole_v = (mouse_hv_report_t)scroll_v;
 
+        dprintf("OUTPUT H=%d V=%d ACC_Hx100=%d ACC_Vx100=%d\n", whole_h, whole_v, (int)(scroll_accumulated_h * 100), (int)(scroll_accumulated_v * 100));
+
         mouse_report.h = whole_h;
 #ifdef PLOOPY_DRAGSCROLL_INVERT
         mouse_report.v = (mouse_hv_report_t)-whole_v;
@@ -181,13 +185,8 @@ report_mouse_t pointing_device_task_kb(report_mouse_t mouse_report) {
         mouse_report.v = whole_v;
 #endif
 
-        // Retain the fractional remainder for the next pointing-device report.
         scroll_accumulated_h -= (float)whole_h;
         scroll_accumulated_v -= (float)whole_v;
-
-        // Clear the X and Y values of the mouse report
-        mouse_report.x = 0;
-        mouse_report.y = 0;
 
         mouse_report.x = 0;
         mouse_report.y = 0;
@@ -218,10 +217,16 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
 
     if (keycode == DRAG_SCROLL) {
 #ifdef PLOOPY_DRAGSCROLL_MOMENTARY
+        if (record->event.pressed != is_drag_scroll) {
+            scroll_accumulated_h = 0.0f;
+            scroll_accumulated_v = 0.0f;
+        }
         is_drag_scroll = record->event.pressed;
 #else
         if (record->event.pressed) {
             toggle_drag_scroll();
+            scroll_accumulated_h = 0.0f;
+            scroll_accumulated_v = 0.0f;
         }
 #endif
     }

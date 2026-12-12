@@ -53,6 +53,14 @@ extern float scroll_accumulated_v;
 #define STARTUP_LED_ON_MS 1000
 #define STARTUP_LED_FALLBACK_MS 2000
 
+/* Windows のドラッグスクロールは、短い入力窓で主軸を決めてから
+   しばらく固定する。サンプルごとの軸スナップによる H/V の頻繁な切替を防ぐ。 */
+#define WINDOWS_DRAG_SCROLL_AXIS_WINDOW_MS 12
+#define WINDOWS_DRAG_SCROLL_IDLE_RESET_MS 100
+#define WINDOWS_DRAG_SCROLL_AXIS_DOMINANCE_RATIO 1.20f
+#define WINDOWS_DRAG_SCROLL_MAX_REPORT_UNITS 96.0f
+#define WINDOWS_DRAG_SCROLL_EPSILON 0.001f
+
 /* mouse_report の v/h は WHEEL_EXTENDED_REPORT 有効時のみ int16_t。
    HIDレポートの論理最小値に合わせ、最小値は -128 / -32768 ではなく -127 / -32767 とする。 */
 #ifdef WHEEL_EXTENDED_REPORT
@@ -88,6 +96,27 @@ static wheel_t right_wheel = {.addr = TMAG5273_D1_I2C_ADDRESS, .pwr_pin = TMAG52
 
 static uint32_t last_scroll_time = 0;
 
+typedef enum {
+    WINDOWS_DRAG_AXIS_UNDECIDED = 0,
+    WINDOWS_DRAG_AXIS_HORIZONTAL,
+    WINDOWS_DRAG_AXIS_VERTICAL,
+} windows_drag_scroll_axis_t;
+
+typedef struct {
+    windows_drag_scroll_axis_t axis;
+    bool                      selecting;
+    uint32_t                  selection_started_at;
+    uint32_t                  last_motion_at;
+    float                     selection_sum_x;
+    float                     selection_sum_y;
+    float                     selection_abs_x;
+    float                     selection_abs_y;
+    float                     pending_output;
+} windows_drag_scroll_state_t;
+
+static windows_drag_scroll_state_t windows_drag_scroll_state = {0};
+static os_variant_t                windows_drag_scroll_last_os = OS_UNSURE;
+
 /* 起動LED。 */
 static uint32_t startup_led_timer   = 0;
 static uint32_t startup_led_timeout = STARTUP_LED_FALLBACK_MS;
@@ -105,13 +134,19 @@ static int32_t gesture_start_position_y = 0;
 static bool     gesture_tail_suppressing  = false;
 static uint32_t gesture_last_motion_timer = 0;
 
+/* Windows の軸選択状態と、保留中の入力をリセットする。 */
+static void windows_drag_scroll_reset(void) {
+    windows_drag_scroll_state = (windows_drag_scroll_state_t){0};
+}
+
 /* ドラッグスクロールの切り替えと、積算値の初期化をまとめる。 */
 static void drag_scroll_set_mode(bool enabled) {
     is_drag_scroll = enabled;
 
-    /* モード切り替え時に前回の端数が残らないようにする。 */
+    /* モード切り替え時に前回の端数・軸選択状態が残らないようにする。 */
     scroll_accumulated_h          = 0.0f;
     scroll_accumulated_v          = 0.0f;
+    windows_drag_scroll_reset();
 }
 
 /* ========================================================================= */
@@ -353,7 +388,7 @@ void keyboard_pre_init_user(void) {
 void keyboard_post_init_user(void) {
     /* ---- デバッグ ----
        有効にする場合は post_rules.mk の CONSOLE_ENABLE = yes も有効にすること。 */
-    // debug_enable   = true;
+    debug_enable   = true;
     // debug_matrix   = true;
     // debug_keyboard = true;
     // debug_mouse    = true;
@@ -999,11 +1034,135 @@ static int16_t wheel_scroll(wheel_t *w, int16_t delta, int8_t sign, bool outside
     return 0;
 }
 
-/* Ploopy標準処理の浮動小数点積算へ渡す前に、macOS/iOSの倍率を適用する。 */
+/*
+ * Windows 用のドラッグスクロール処理。
+ *
+ * 1. 最初の短い時間窓に入った X/Y の絶対移動量を比較して主軸を決める。
+ * 2. 選ばれた軸だけを、連続した移動が止まるまで使う。
+ * 3. 選択前の入力は主軸分だけ保留し、軸決定後に小分けして出力する。
+ *
+ * これにより、ボール由来のスクロールでサンプルごとに H/V が
+ * 入れ替わるのを防ぐ。別軸へ切り替えるには短い無操作時間が必要になる。
+ */
+static void windows_drag_scroll_filter(float *movement_x, float *movement_y) {
+    const float    raw_x     = *movement_x;
+    const float    raw_y     = *movement_y;
+    const bool     has_motion = (raw_x != 0.0f) || (raw_y != 0.0f);
+    const uint32_t now        = timer_read32();
+
+    /* 既定では両軸を止める。選択した軸だけ最後に戻す。 */
+    *movement_x = 0.0f;
+    *movement_y = 0.0f;
+
+    /* 100ms 無操作で軸ロックを解除する。
+       保留出力が残っている場合は、出し切ってから解除する。 */
+    if (windows_drag_scroll_state.axis != WINDOWS_DRAG_AXIS_UNDECIDED &&
+        fabsf(windows_drag_scroll_state.pending_output) <= WINDOWS_DRAG_SCROLL_EPSILON &&
+        timer_elapsed32(windows_drag_scroll_state.last_motion_at) >= WINDOWS_DRAG_SCROLL_IDLE_RESET_MS) {
+        windows_drag_scroll_reset();
+    }
+
+    if (windows_drag_scroll_state.axis == WINDOWS_DRAG_AXIS_UNDECIDED) {
+        if (has_motion) {
+            if (!windows_drag_scroll_state.selecting) {
+                windows_drag_scroll_state.selecting           = true;
+                windows_drag_scroll_state.selection_started_at = now;
+                windows_drag_scroll_state.selection_sum_x      = 0.0f;
+                windows_drag_scroll_state.selection_sum_y      = 0.0f;
+                windows_drag_scroll_state.selection_abs_x      = 0.0f;
+                windows_drag_scroll_state.selection_abs_y      = 0.0f;
+            }
+
+            windows_drag_scroll_state.last_motion_at = now;
+            windows_drag_scroll_state.selection_sum_x += raw_x;
+            windows_drag_scroll_state.selection_sum_y += raw_y;
+            windows_drag_scroll_state.selection_abs_x += fabsf(raw_x);
+            windows_drag_scroll_state.selection_abs_y += fabsf(raw_y);
+        }
+
+        /* 12ms 分の入力を見て主軸を確定する。ほぼ同量なら縦を優先する。 */
+        if (windows_drag_scroll_state.selecting &&
+            timer_elapsed32(windows_drag_scroll_state.selection_started_at) >= WINDOWS_DRAG_SCROLL_AXIS_WINDOW_MS) {
+            if (windows_drag_scroll_state.selection_abs_x >=
+                windows_drag_scroll_state.selection_abs_y * WINDOWS_DRAG_SCROLL_AXIS_DOMINANCE_RATIO) {
+                windows_drag_scroll_state.axis          = WINDOWS_DRAG_AXIS_HORIZONTAL;
+                windows_drag_scroll_state.pending_output = windows_drag_scroll_state.selection_sum_x;
+            } else {
+                windows_drag_scroll_state.axis          = WINDOWS_DRAG_AXIS_VERTICAL;
+                windows_drag_scroll_state.pending_output = windows_drag_scroll_state.selection_sum_y;
+            }
+
+            windows_drag_scroll_state.selecting      = false;
+            windows_drag_scroll_state.selection_sum_x = 0.0f;
+            windows_drag_scroll_state.selection_sum_y = 0.0f;
+            windows_drag_scroll_state.selection_abs_x = 0.0f;
+            windows_drag_scroll_state.selection_abs_y = 0.0f;
+        }
+    } else if (has_motion) {
+        /* 選択済みの軸だけを蓄積し、もう片方の軸は捨てる。 */
+        windows_drag_scroll_state.last_motion_at = now;
+        if (windows_drag_scroll_state.axis == WINDOWS_DRAG_AXIS_HORIZONTAL) {
+            windows_drag_scroll_state.pending_output += raw_x;
+        } else {
+            windows_drag_scroll_state.pending_output += raw_y;
+        }
+    }
+
+    /* 1レポートが飽和しないよう、H/V の除数を考慮して小分けにする。
+       現在の V 除数 0.3 でも、1回あたりの出力は 96 未満に収まる。 */
+    if (windows_drag_scroll_state.axis == WINDOWS_DRAG_AXIS_HORIZONTAL) {
+        const float max_chunk = WINDOWS_DRAG_SCROLL_MAX_REPORT_UNITS * PLOOPY_DRAGSCROLL_DIVISOR_H;
+        float       chunk      = windows_drag_scroll_state.pending_output;
+        if (chunk > max_chunk) {
+            chunk = max_chunk;
+        } else if (chunk < -max_chunk) {
+            chunk = -max_chunk;
+        }
+        windows_drag_scroll_state.pending_output -= chunk;
+        *movement_x = chunk;
+    } else if (windows_drag_scroll_state.axis == WINDOWS_DRAG_AXIS_VERTICAL) {
+        const float max_chunk = WINDOWS_DRAG_SCROLL_MAX_REPORT_UNITS * PLOOPY_DRAGSCROLL_DIVISOR_V;
+        float       chunk      = windows_drag_scroll_state.pending_output;
+        if (chunk > max_chunk) {
+            chunk = max_chunk;
+        } else if (chunk < -max_chunk) {
+            chunk = -max_chunk;
+        }
+        windows_drag_scroll_state.pending_output -= chunk;
+        *movement_y = chunk;
+    }
+
+    /* 出力を出し切った後、無操作が続いていれば次の軸選択に戻す。 */
+    if (windows_drag_scroll_state.axis != WINDOWS_DRAG_AXIS_UNDECIDED &&
+        fabsf(windows_drag_scroll_state.pending_output) <= WINDOWS_DRAG_SCROLL_EPSILON &&
+        timer_elapsed32(windows_drag_scroll_state.last_motion_at) >= WINDOWS_DRAG_SCROLL_IDLE_RESET_MS) {
+        windows_drag_scroll_reset();
+    }
+}
+
+/* Ploopy標準処理の積算へ渡す前に、ホストOS別の処理を行う。 */
 void pointing_device_task_pre_drag_scroll_user(float *movement_x, float *movement_y) {
-    if (host_is_apple(detected_host_os())) {
+    const os_variant_t host_os = detected_host_os();
+
+    /* KVM 等でホストOSが切り替わった場合、Windows 側の軸状態を持ち越さない。 */
+    if (host_os != windows_drag_scroll_last_os) {
+        windows_drag_scroll_reset();
+        windows_drag_scroll_last_os = host_os;
+    }
+
+    /* macOS/iOS の既存処理は変更しない。 */
+    if (host_is_apple(host_os)) {
         *movement_x *= PLOOPY_DRAGSCROLL_MAC_SCALE_H;
         *movement_y *= PLOOPY_DRAGSCROLL_MAC_SCALE_V;
+    } else if (host_os == OS_WINDOWS) {
+        windows_drag_scroll_filter(movement_x, movement_y);
+    } else {
+        /* Linux / OS_UNSURE は従来のサンプル単位の軸スナップを維持する。 */
+        if (fabsf(*movement_y) >= fabsf(*movement_x)) {
+            *movement_x = 0.0f;
+        } else {
+            *movement_y = 0.0f;
+        }
     }
 }
 
