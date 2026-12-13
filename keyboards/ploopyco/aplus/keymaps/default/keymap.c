@@ -110,8 +110,8 @@ static void drag_scroll_set_mode(bool enabled) {
     is_drag_scroll = enabled;
 
     /* モード切り替え時に前回の端数が残らないようにする。 */
-    scroll_accumulated_h          = 0.0f;
-    scroll_accumulated_v          = 0.0f;
+    scroll_accumulated_h = 0.0f;
+    scroll_accumulated_v = 0.0f;
 }
 
 /* ========================================================================= */
@@ -999,11 +999,50 @@ static int16_t wheel_scroll(wheel_t *w, int16_t delta, int8_t sign, bool outside
     return 0;
 }
 
-/* Ploopy標準処理の浮動小数点積算へ渡す前に、macOS/iOSの倍率を適用する。 */
+/* Ploopy標準処理の浮動小数点積算へ渡す前に、OSごとの補正を適用する。 */
 void pointing_device_task_pre_drag_scroll_user(float *movement_x, float *movement_y) {
-    if (host_is_apple(detected_host_os())) {
+    const os_variant_t os = detected_host_os();
+
+    if (host_is_apple(os)) {
         *movement_x *= PLOOPY_DRAGSCROLL_MAC_SCALE_H;
         *movement_y *= PLOOPY_DRAGSCROLL_MAC_SCALE_V;
+    } else if (os == OS_WINDOWS) {
+        static float avg_x         = 0.0f;
+        static float avg_y         = 0.0f;
+        static bool  is_horizontal = false;
+
+        const float ax = fabsf(*movement_x);
+        const float ay = fabsf(*movement_y);
+
+        /* 動きがないときは、平均と軸状態をリセットして終了 */
+        if (ax == 0.0f && ay == 0.0f) {
+            avg_x         = 0.0f;
+            avg_y         = 0.0f;
+            is_horizontal = false;
+            return;
+        }
+
+        /* 直近の動きを混ぜる (0.85 が大きいほど過去を重視) */
+        avg_x = avg_x * 0.85f + ax * 0.15f;
+        avg_y = avg_y * 0.85f + ay * 0.15f;
+
+        if (is_horizontal) {
+            /* 横から縦へ戻るのは、横の優勢が弱まったとき(緩い条件) */
+            if (avg_x < avg_y * 1.5f) {
+                is_horizontal = false;
+            }
+        } else {
+            /* 縦から横へ入るのは、横が圧倒的なとき(厳しい条件) */
+            if (avg_x > avg_y * 3.0f) {
+                is_horizontal = true;
+            }
+        }
+
+        if (is_horizontal) {
+            *movement_y = 0.0f;
+        } else {
+            *movement_x = 0.0f;
+        }
     }
 }
 
