@@ -20,6 +20,7 @@
 #include "rgblight.h"
 #include "print.h"
 #include "action.h"
+#include "secret.h"
 #include <math.h>
 
 #include "../../../common/tmag5273wheel.h"
@@ -422,6 +423,9 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
 /* コンボの判定時間。 */
 #define PHYSICAL_COMBO_TERM_MS 50
 
+/* パスワードコンボは、2ボタンを同時に1秒間押し続けた場合だけ実行する。 */
+#define PHYSICAL_PASSWORD_HOLD_MS 1000
+
 /* 50ms内に現実的に発生する押下・解放イベント数より十分大きなバッファ。 */
 #define PHYSICAL_EVENT_BUFFER_SIZE 64
 
@@ -449,6 +453,7 @@ enum physical_combo_actions {
     PHYS_ACTION_MAXIMIZE,
     PHYS_ACTION_MINIMIZE,
     PHYS_ACTION_MISSION_CONTROL,
+    PHYS_ACTION_PASSWORD,
 };
 
 /* 押下・解放イベントと、その押下を識別するID。 */
@@ -466,6 +471,7 @@ static uint16_t physical_next_press_id                       = 1;
 static uint32_t physical_pressed_at[PHYS_BUTTON_COUNT] = {0};
 static uint32_t physical_group_started_at              = 0;
 static uint32_t physical_candidate_started_at          = 0;
+static uint32_t physical_password_hold_started_at      = 0;
 
 static uint8_t physical_down_mask        = 0;
 static uint8_t physical_consumed_mask    = 0;
@@ -568,6 +574,11 @@ static void physical_combo_set_candidate(enum physical_combo_actions action, uin
 
     physical_candidate_press_id_a = physical_current_press_id[a];
     physical_candidate_press_id_b = physical_current_press_id[b];
+
+    /* パスワードは2つ目のボタンが押され、ペアが成立した時点から長押し時間を計測する。 */
+    if (action == PHYS_ACTION_PASSWORD) {
+        physical_password_hold_started_at = timer_read32();
+    }
 }
 
 /* 4隅がすべて押され、4つの押下が判定時間内に収まっているか調べる。 */
@@ -610,7 +621,7 @@ static void physical_combo_detect(void) {
 
     /*
      * 1回の押下で複数のペアが同時に成立した場合の優先順位:
-     * 最小化 > 左寄せ > 右寄せ > 最大化 > Mission Control
+     * 最小化 > 左寄せ > 右寄せ > 最大化 > Mission Control > パスワード
      */
     if (physical_pair_is_down(PHYS_BOTTOM_LEFT, PHYS_BOTTOM_RIGHT)) {
         physical_combo_set_candidate(PHYS_ACTION_MINIMIZE, PHYS_BOTTOM_LEFT, PHYS_BOTTOM_RIGHT);
@@ -622,6 +633,13 @@ static void physical_combo_detect(void) {
         physical_combo_set_candidate(PHYS_ACTION_MAXIMIZE, PHYS_TOP_LEFT_INNER, PHYS_TOP_RIGHT_INNER);
     } else if (physical_pair_is_down(PHYS_LEFT_KNOB, PHYS_RIGHT_KNOB)) {
         physical_combo_set_candidate(PHYS_ACTION_MISSION_CONTROL, PHYS_LEFT_KNOB, PHYS_RIGHT_KNOB);
+    } else if (
+        SECRET_PASSWORD_BUTTON_A < PHYS_BUTTON_COUNT &&
+        SECRET_PASSWORD_BUTTON_B < PHYS_BUTTON_COUNT &&
+        SECRET_PASSWORD_BUTTON_A != SECRET_PASSWORD_BUTTON_B &&
+        physical_pair_is_down(SECRET_PASSWORD_BUTTON_A, SECRET_PASSWORD_BUTTON_B)
+    ) {
+        physical_combo_set_candidate(PHYS_ACTION_PASSWORD, SECRET_PASSWORD_BUTTON_A, SECRET_PASSWORD_BUTTON_B);
     }
 }
 
@@ -648,6 +666,19 @@ static void physical_combo_execute(enum physical_combo_actions action) {
             mission_control();
             break;
 
+        case PHYS_ACTION_PASSWORD: {
+            const os_variant_t os = detected_host_os();
+
+            if (host_is_apple(os)) {
+                SEND_STRING(SECRET_PASSWORD_MACOS SS_TAP(X_ENTER));
+            } else if (os == OS_WINDOWS) {
+                SEND_STRING(SECRET_PASSWORD_WINDOWS SS_TAP(X_ENTER));
+            } else {
+                dprintf("Password combo ignored: unsupported host OS\n");
+            }
+            break;
+        }
+
         default:
             break;
     }
@@ -661,9 +692,10 @@ static void physical_combo_reset_group(void) {
     physical_bootloader_pending = false;
     physical_combo_candidate    = PHYS_ACTION_NONE;
 
-    physical_group_started_at     = 0;
-    physical_candidate_started_at = 0;
-    physical_candidate_press_id_a = 0;
+    physical_group_started_at         = 0;
+    physical_candidate_started_at     = 0;
+    physical_password_hold_started_at = 0;
+    physical_candidate_press_id_a     = 0;
     physical_candidate_press_id_b = 0;
 
     for (uint8_t i = 0; i < PHYS_BUTTON_COUNT; i++) {
@@ -737,6 +769,18 @@ static void physical_combo_task(void) {
 
     if (physical_bootloader_pending) {
         physical_combo_finish(true);
+        return;
+    }
+
+    if (physical_combo_candidate == PHYS_ACTION_PASSWORD) {
+        const uint8_t password_mask = PHYS_BIT(SECRET_PASSWORD_BUTTON_A) | PHYS_BIT(SECRET_PASSWORD_BUTTON_B);
+
+        /* どちらかを離す、または別のボタンも押された場合は送信せず通常入力として再生する。 */
+        if (physical_down_mask != password_mask) {
+            physical_combo_finish(false);
+        } else if (timer_elapsed32(physical_password_hold_started_at) >= PHYSICAL_PASSWORD_HOLD_MS) {
+            physical_combo_finish(true);
+        }
         return;
     }
 
@@ -878,8 +922,11 @@ static bool physical_combo_process_record(uint16_t keycode, keyrecord_t *record)
         }
 
         physical_current_press_id[index] = 0;
-        physical_down_mask &= ~bit;
+        physical_down_mask &= (uint8_t)~bit;
     }
+
+    /* 押下・解放後の状態で再判定し、パスワード長押しのキャンセルを即時反映する。 */
+    physical_combo_task();
 
     return true;
 }
