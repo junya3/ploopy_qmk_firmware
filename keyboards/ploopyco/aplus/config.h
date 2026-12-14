@@ -44,6 +44,9 @@
 #define PLOOPY_DRAGSCROLL_DIVISOR_V 0.3
 #define PLOOPY_DRAGSCROLL_INVERT
 
+#define PLOOPY_DRAGSCROLL_MAC_SCALE_H 0.010f
+#define PLOOPY_DRAGSCROLL_MAC_SCALE_V 0.003f
+
 /* PMW3360 Settings */
 #define PMW33XX_LIFTOFF_DISTANCE 0x00
 #define PMW33XX_CS_PIN GP5
@@ -84,5 +87,5 @@
 // --------------------------------------
 
 /* DPI Settings */
-#define PLOOPY_DPI_OPTIONS { 600 }
+#define PLOOPY_DPI_OPTIONS { 800 }
 #define PLOOPY_DPI_DEFAULT 0
