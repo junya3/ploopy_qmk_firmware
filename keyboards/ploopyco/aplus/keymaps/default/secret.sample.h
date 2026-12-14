@@ -1,0 +1,7 @@
+#pragma once
+
+#define SECRET_PASSWORD_MACOS    "ここにMac用の文字列"
+#define SECRET_PASSWORD_WINDOWS "ここにWindows用の文字列"
+
+#define SECRET_PASSWORD_BUTTON_A PHYS_BUTTON_COUNT
+#define SECRET_PASSWORD_BUTTON_B PHYS_BUTTON_COUNT
