@@ -208,7 +208,6 @@ static void mission_control(void) {
 /* ジェスチャー                                                              */
 /* ========================================================================= */
 
-/* サブモジュール側の既定関数を上書きし、方向ごとの動作をここで定義する。 */
 void pointing_device_gestures_trigger(uint8_t direction) {
     const os_variant_t host_os  = detected_host_os();
     const bool         is_apple = host_is_apple(host_os);
@@ -217,52 +216,45 @@ void pointing_device_gestures_trigger(uint8_t direction) {
     switch (direction) {
         case 0: /* East: 次の仮想デスクトップ */
             if (host_os == OS_WINDOWS) {
-                tap_code16(LCG(KC_RIGHT)); /* CTRL + GUI + RIGHT */
+                tap_code16(LCG(KC_RIGHT));
             } else if (host_os == OS_LINUX) {
-                tap_code16(LCA(KC_RIGHT)); /* CTRL + ALT + RIGHT */
+                tap_code16(LCA(KC_RIGHT));
             } else {
-                tap_code16(LCTL(KC_RIGHT)); /* macOS: CTRL + RIGHT */
+                tap_code16(LCTL(KC_RIGHT));
             }
             break;
 
-        case 1: /* South-East: ペースト */
-            tap_code16(is_apple ? G(KC_V) : C(KC_V));
-            break;
-
-        case 2: /* South: コピー */
-            tap_code16(is_apple ? G(KC_C) : C(KC_C));
-            break;
-
-        case 3: /* South-West: カット */
-            tap_code16(is_apple ? G(KC_X) : C(KC_X));
+        case 2: /* South: Control Center */
+            if (is_apple) {
+                tap_code16(LCTL(KC_DOWN));
+            } else if (host_os == OS_WINDOWS) {
+                tap_code16(LGUI(KC_A));
+            }
             break;
 
         case 4: /* West: 前の仮想デスクトップ */
             if (host_os == OS_WINDOWS) {
-                tap_code16(LCG(KC_LEFT)); /* CTRL + GUI + LEFT */
+                tap_code16(LCG(KC_LEFT));
             } else if (host_os == OS_LINUX) {
-                tap_code16(LCA(KC_LEFT)); /* CTRL + ALT + LEFT */
+                tap_code16(LCA(KC_LEFT));
             } else {
-                tap_code16(LCTL(KC_LEFT)); /* macOS: CTRL + LEFT */
+                tap_code16(LCTL(KC_LEFT));
             }
             break;
 
-        case 5: /* North-West: Undo */
-            tap_code16(is_apple ? G(KC_Z) : C(KC_Z));
-            break;
-
-        case 6: /* North: Task View / Mission Control (Linux は未割り当て) */
+        case 6: /* North: ウィンドウ最大化 */
             if (host_os == OS_WINDOWS) {
-                tap_code16(LGUI(KC_TAB));
+                tap_code16(LGUI(KC_UP));
             } else if (is_apple) {
-                tap_code16(LCTL(KC_UP));
+                tap_code16(LALT(KC_UP));
             }
             break;
 
-        case 7: /* North-East: Redo */
-            tap_code16(is_apple ? LSG(KC_Z) : C(KC_Y));
-            break;
-
+        /* 斜め方向は無効 */
+        case 1:
+        case 3:
+        case 5:
+        case 7:
         default:
             break;
     }
@@ -633,12 +625,7 @@ static void physical_combo_detect(void) {
         physical_combo_set_candidate(PHYS_ACTION_MAXIMIZE, PHYS_TOP_LEFT_INNER, PHYS_TOP_RIGHT_INNER);
     } else if (physical_pair_is_down(PHYS_LEFT_KNOB, PHYS_RIGHT_KNOB)) {
         physical_combo_set_candidate(PHYS_ACTION_MISSION_CONTROL, PHYS_LEFT_KNOB, PHYS_RIGHT_KNOB);
-    } else if (
-        SECRET_PASSWORD_BUTTON_A < PHYS_BUTTON_COUNT &&
-        SECRET_PASSWORD_BUTTON_B < PHYS_BUTTON_COUNT &&
-        SECRET_PASSWORD_BUTTON_A != SECRET_PASSWORD_BUTTON_B &&
-        physical_pair_is_down(SECRET_PASSWORD_BUTTON_A, SECRET_PASSWORD_BUTTON_B)
-    ) {
+    } else if (SECRET_PASSWORD_BUTTON_A < PHYS_BUTTON_COUNT && SECRET_PASSWORD_BUTTON_B < PHYS_BUTTON_COUNT && SECRET_PASSWORD_BUTTON_A != SECRET_PASSWORD_BUTTON_B && physical_pair_is_down(SECRET_PASSWORD_BUTTON_A, SECRET_PASSWORD_BUTTON_B)) {
         physical_combo_set_candidate(PHYS_ACTION_PASSWORD, SECRET_PASSWORD_BUTTON_A, SECRET_PASSWORD_BUTTON_B);
     }
 }
@@ -696,7 +683,7 @@ static void physical_combo_reset_group(void) {
     physical_candidate_started_at     = 0;
     physical_password_hold_started_at = 0;
     physical_candidate_press_id_a     = 0;
-    physical_candidate_press_id_b = 0;
+    physical_candidate_press_id_b     = 0;
 
     for (uint8_t i = 0; i < PHYS_BUTTON_COUNT; i++) {
         physical_current_press_id[i] = 0;
